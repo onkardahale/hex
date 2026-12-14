@@ -36,7 +36,7 @@ const DIGITS: usize = 16;
 const MAX_NAME_CHARS: usize = 64;
 
 /// The model families Hex's runtime handles, with the names people know.
-const ARCHITECTURES: [(&str, &str); 8] = [
+const ARCHITECTURES: [(&str, &str); 9] = [
     ("parakeet", "Parakeet"),
     ("whisper", "Whisper"),
     ("qwen3_asr", "Qwen3-ASR"),
@@ -45,6 +45,7 @@ const ARCHITECTURES: [(&str, &str); 8] = [
     ("sensevoice", "SenseVoice"),
     ("gigaam", "GigaAM"),
     ("granite_speech5_ctc", "Granite Speech"),
+    ("lfm3", "LFM3 Audio"),
 ];
 
 /// The header key a Parakeet with a language prompt (`target_lang`) carries:
@@ -379,7 +380,8 @@ fn build(id: CustomModelId, manifest: &Manifest) -> ModelDefinition {
         // The header's lang_detect decides Auto (Granite always offers it). A
         // no-hint family (Parakeet, GigaAM) hears the language itself without
         // a hint, the way the catalog's v3-type entries do.
-        supports_language_detection: detects_language(architecture, manifest.detects_language),
+        supports_language_detection: detects_language(architecture, manifest.detects_language)
+            || architecture == "lfm3",
     }
 }
 
@@ -630,15 +632,19 @@ fn profile(header: &GgufHeader, file_name: &str, types: TensorTypes) -> Result<P
         bail!(
             "its architecture is {architecture}, so it was made for another program. Hex runs \
              only GGUF files converted with transcribe.cpp (Parakeet, Whisper, Qwen3-ASR, \
-             Cohere Transcribe, SenseVoice, GigaAM, or Granite Speech); for a model in \
-             Hex's list, download it from the list instead"
+             Cohere Transcribe, SenseVoice, GigaAM, or Granite Speech), plus LFM3 Audio \
+             files for llama.cpp; for a model in Hex's list, download it from the list instead"
         );
     }
-    let Some(variant) = header.string("stt.variant") else {
-        bail!(
+    // LFM3 Audio files come from llama.cpp, which writes no stt.variant; the
+    // llama.cpp backend is the variant that matters for them.
+    let variant = match header.string("stt.variant") {
+        Some(variant) => variant,
+        None if architecture == "lfm3" => "llama.cpp",
+        None => bail!(
             "it has no stt.variant; convert it with transcribe.cpp's converter for {}",
             family(architecture)
-        );
+        ),
     };
     if header.tensor_types.is_empty() {
         bail!("it has no tensors");
@@ -780,6 +786,19 @@ fn copy_and_record(
     let header = gguf_header::read(partial)?;
     let profile = profile(&header, &file_stem(source), types)
         .map_err(|error| eyre!("{} can't be imported: {error}", display_name(source)))?;
+    let projector_source = if profile.architecture == "lfm3" {
+        Some(
+            crate::transcription::lfm3_session::projector_beside(source).ok_or_else(|| {
+                eyre!(
+                    "{} can't be imported: LFM3 Audio needs its audio projector beside it \
+                 (a sibling mmproj-*.gguf in the same folder)",
+                    display_name(source)
+                )
+            })?,
+        )
+    } else {
+        None
+    };
     let id = CustomModelId::from_sha256(&sha256);
     let file = model_file(directory, id);
     let manifest_path = manifest_file(directory, id);
@@ -793,6 +812,9 @@ fn copy_and_record(
     // picks up languages and prompts it now understands.
     if let Some(existing) = existing.clone().filter(|_| intact(&file, &sha256)) {
         fs::remove_file(partial)?;
+        if let Some(projector_source) = &projector_source {
+            copy_projector(projector_source, directory, id, canceled)?;
+        }
         write_manifest(
             directory,
             id,
@@ -817,6 +839,13 @@ fn copy_and_record(
         &receipt_path(&file),
         &Receipt::of(&file, sha256.clone())?,
     )?;
+    if let Some(projector_source) = &projector_source {
+        if let Err(error) = copy_projector(projector_source, directory, id, canceled) {
+            let _ = fs::remove_file(&file);
+            let _ = fs::remove_file(receipt_path(&file));
+            return Err(error);
+        }
+    }
     write_manifest(
         directory,
         id,
@@ -858,6 +887,37 @@ fn intact(file: &Path, sha256: &str) -> bool {
         .ok()
         .and_then(|data| serde_json::from_slice::<Receipt>(&data).ok())
         .is_some_and(|receipt| receipt.sha256 == sha256 && receipt.holds(&metadata))
+}
+
+fn projector_file(directory: &Path, id: CustomModelId) -> PathBuf {
+    directory.join(format!("{}-mmproj.gguf", id.digits()))
+}
+
+fn copy_projector(
+    source: &Path,
+    directory: &Path,
+    id: CustomModelId,
+    canceled: &AtomicBool,
+) -> Result<()> {
+    let destination = projector_file(directory, id);
+    if destination.is_file() {
+        return Ok(());
+    }
+    let partial = directory.join(format!(".import-{}-mmproj.partial", id.digits()));
+    if let Err(error) = copy_hashing(source, &partial, canceled) {
+        let _ = fs::remove_file(&partial);
+        return Err(error);
+    }
+    if let Err(error) = crate::durable::sync_file(&partial) {
+        let _ = fs::remove_file(&partial);
+        return Err(error.into());
+    }
+    if let Err(error) = fs::rename(&partial, &destination) {
+        let _ = fs::remove_file(&partial);
+        return Err(error.into());
+    }
+    crate::durable::sync_directory(directory)?;
+    Ok(())
 }
 
 fn copy_hashing(source: &Path, destination: &Path, canceled: &AtomicBool) -> Result<(u64, String)> {
@@ -1104,6 +1164,12 @@ pub fn remove(id: CustomModelId) -> Result<()> {
         }
     } else {
         super::models::remove_installed_at(&model_file(&directory, id))?;
+        match fs::remove_file(projector_file(&directory, id)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.into());
+            }
+            _ => {}
+        }
     }
     match fs::remove_file(manifest_file(&directory, id)) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),

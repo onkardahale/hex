@@ -23,7 +23,8 @@ use crate::transcription::WarmTranscriber;
 use crate::transcription::engine::{PendingTranscript, TranscriptionEngine};
 use crate::transcription::gguf_session::{OfflineGgufSession, output_truncated};
 use crate::transcription::models::{
-    TranscriptionModelId, TranscriptionSelection, model_path, validate,
+    ModelDefinition, ModelRuntime, TranscriptionModelId, TranscriptionSelection, model_path,
+    validate,
 };
 
 pub struct Parakeet {
@@ -1262,6 +1263,13 @@ impl Parakeet {
         } else {
             transcribe_cpp::disable_logging();
         }
+        if let Some(selection) = selection {
+            let definition = validate(selection)?;
+            if matches!(&definition.runtime, ModelRuntime::Gguf(artifact) if artifact.architecture == "lfm3")
+            {
+                return Self::load_lfm3(model_path, &definition, selection);
+            }
+        }
         let model = Model::load_with(
             model_path,
             &ModelOptions {
@@ -1340,6 +1348,50 @@ impl Parakeet {
                 &architecture,
                 capabilities.max_audio_ms,
             ),
+            _weights: MODEL_WEIGHTS.track(weights_bytes),
+        })
+    }
+
+    fn load_lfm3(
+        model_path: &std::path::Path,
+        definition: &ModelDefinition,
+        selection: &TranscriptionSelection,
+    ) -> Result<Self> {
+        let projector = crate::transcription::lfm3_session::projector_beside(model_path)
+            .ok_or_else(|| {
+                eyre!(
+                    "{} needs its LFM3 audio projector beside the model file (mmproj-*.gguf)",
+                    definition.name
+                )
+            })?;
+        let ModelRuntime::Gguf(artifact) = &definition.runtime else {
+            return Err(eyre!(
+                "{} is not a GGUF transcription model",
+                definition.name
+            ));
+        };
+        let language = crate::transcription::gguf_session::validate_gguf_artifact(
+            model_path,
+            definition,
+            "lfm3",
+            &artifact.variant,
+            selection,
+            true,
+        )?;
+        let options = RunOptions {
+            timestamps: TimestampKind::Segment,
+            language,
+            ..Default::default()
+        };
+        let session = OfflineGgufSession::new_lfm3(model_path.to_path_buf(), projector)?;
+        let weights_bytes = std::fs::metadata(model_path).map_or(0, |meta| meta.len() as usize);
+        tracing::info!(model = ?model_path, "loaded LFM3 Audio transcription model");
+        Ok(Self {
+            session,
+            options,
+            name: "llama-server-lfm3".to_owned(),
+            selection: Some(selection.clone()),
+            max_audio_samples: Some(30_000 * 16),
             _weights: MODEL_WEIGHTS.track(weights_bytes),
         })
     }

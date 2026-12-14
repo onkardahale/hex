@@ -6,11 +6,12 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
 
+use crate::transcription::lfm3_session::Lfm3Backend;
 use crate::transcription::models::{
     AUTO_LANGUAGE, ModelDefinition, ModelRuntime, TranscriptionSelection,
 };
@@ -202,8 +203,9 @@ fn corrects_sounds_like(vocabulary: VocabularySlot, kind: RunKind, spellings_onl
 const RECENT_RUN: Duration = Duration::from_secs(60);
 
 pub(crate) struct OfflineGgufSession {
-    model: transcribe_cpp::Model,
+    model: Option<transcribe_cpp::Model>,
     session: Option<transcribe_cpp::Session>,
+    lfm3: Option<Lfm3Backend>,
     options: transcribe_cpp::SessionOptions,
     /// When the last run or live stream completed; `None` until the first.
     last_run: Option<Instant>,
@@ -236,7 +238,9 @@ impl OfflineGgufSession {
     pub(crate) fn set_threads_for_test(&mut self, n_threads: i32) -> transcribe_cpp::Result<()> {
         self.options.n_threads = n_threads;
         self.session = None;
-        self.session = Some(self.model.session_with(&self.options)?);
+        if let Some(model) = &self.model {
+            self.session = Some(model.session_with(&self.options)?);
+        }
         Ok(())
     }
 
@@ -249,7 +253,8 @@ impl OfflineGgufSession {
             .capabilities()
             .is_ok_and(|capabilities| capabilities.supports_streaming);
         Ok(Self {
-            model,
+            model: Some(model),
+            lfm3: None,
             session: Some(session),
             options,
             last_run: None,
@@ -264,11 +269,34 @@ impl OfflineGgufSession {
         })
     }
 
+    pub(crate) fn new_lfm3(model_path: PathBuf, projector_path: PathBuf) -> Result<Self> {
+        Ok(Self {
+            model: None,
+            session: None,
+            lfm3: Some(Lfm3Backend::new(model_path, projector_path)),
+            options: transcribe_cpp::SessionOptions::default(),
+            last_run: None,
+            vocabulary: VocabularySlot::None,
+            architecture: "lfm3".to_owned(),
+            streaming: StreamCache::default(),
+            stream_menus: None,
+            stream_menus_read: false,
+            stream_path: None,
+            supports_streaming: false,
+            languages: None,
+        })
+    }
+
     /// Lets a dictation's whole-clip runs on Auto be limited to the chosen
     /// languages `definition` knows (Labs › Only my languages).
     pub(crate) fn limit_auto_languages(&mut self, definition: &ModelDefinition, language: &str) {
+        if self.lfm3.is_some() {
+            return;
+        }
         let engine = self
             .model
+            .as_ref()
+            .expect("a transcribe-cpp session has a model")
             .capabilities()
             .ok()
             .map(|capabilities| capabilities.allowed_languages.into());
@@ -386,7 +414,12 @@ impl OfflineGgufSession {
         if !self.supports_streaming {
             return;
         }
-        let Some(device_type) = self.model.device().ok().map(|device| device.device_type) else {
+        let Some(device_type) = self
+            .model
+            .as_ref()
+            .and_then(|model| model.device().ok())
+            .map(|device| device.device_type)
+        else {
             return;
         };
         if !forced && !matches!(device_type, DeviceType::Gpu | DeviceType::Igpu) {
@@ -462,6 +495,9 @@ impl OfflineGgufSession {
     /// capture without a restart. A session whose gated probe never ran, or
     /// never passed, does nothing here.
     pub(crate) fn refresh_stream(&mut self, options: &transcribe_cpp::RunOptions) {
+        if self.lfm3.is_some() {
+            return;
+        }
         let tuning = self.tuning();
         if !self.streaming.wants(tuning) {
             return;
@@ -535,9 +571,21 @@ impl OfflineGgufSession {
         cancel: &transcribe_cpp::CancelToken,
         drive: impl FnOnce(&mut transcribe_cpp::Stream<'_>) -> R,
     ) -> transcribe_cpp::Result<R> {
+        if self.lfm3.is_some() {
+            return Err(transcribe_cpp::Error::NotImplemented(
+                "LFM3 Audio does not stream in Hex".to_owned(),
+            ));
+        }
         let mut session = match self.session.take() {
             Some(session) => session,
-            None => self.model.session_with(&self.options)?,
+            None => match self.model.as_ref() {
+                Some(model) => model.session_with(&self.options)?,
+                None => {
+                    return Err(transcribe_cpp::Error::NotImplemented(
+                        "this session has no transcribe-cpp model".to_owned(),
+                    ));
+                }
+            },
         };
         session.set_cancel_token(cancel);
         // A live dictation on a Parakeet-decoded head blocks the scripts the
@@ -556,7 +604,10 @@ impl OfflineGgufSession {
         if result.is_ok() {
             self.last_run = Some(Instant::now());
         }
-        self.session = self.model.session_with(&self.options).ok();
+        self.session = self
+            .model
+            .as_ref()
+            .and_then(|model| model.session_with(&self.options).ok());
         result
     }
 
@@ -588,6 +639,19 @@ impl OfflineGgufSession {
         options: &transcribe_cpp::RunOptions,
         kind: RunKind,
     ) -> transcribe_cpp::Result<transcribe_cpp::Transcript> {
+        if let Some(backend) = &mut self.lfm3 {
+            let language = options.language.clone();
+            let result = match kind {
+                RunKind::Warmup => backend
+                    .warm()
+                    .map(|()| transcribe_cpp::Transcript::default()),
+                RunKind::Transcript => backend.transcribe(samples, language.as_deref()),
+            };
+            if result.is_ok() {
+                self.last_run = Some(Instant::now());
+            }
+            return result;
+        }
         if skips_speechless_terms_run(self.vocabulary, kind, samples) {
             // Dictation pre-gates its audio, but files, meetings, and the local
             // API reach the model directly. A term-list model reads its prompt
@@ -606,7 +670,14 @@ impl OfflineGgufSession {
         // overlap two sessions' persistent decoder state.
         let mut session = match self.session.take() {
             Some(session) => session,
-            None => self.model.session_with(&self.options)?,
+            None => match self.model.as_ref() {
+                Some(model) => model.session_with(&self.options)?,
+                None => {
+                    return Err(transcribe_cpp::Error::NotImplemented(
+                        "this session has no transcribe-cpp model".to_owned(),
+                    ));
+                }
+            },
         };
         if let Some(cancel) = job_cancel() {
             session.set_cancel_token(&cancel);
@@ -672,7 +743,13 @@ impl OfflineGgufSession {
         {
             self.last_run = Some(Instant::now());
         }
-        match self.model.session_with(&self.options) {
+        let recreated = match self.model.as_ref() {
+            Some(model) => model.session_with(&self.options),
+            None => Err(transcribe_cpp::Error::NotImplemented(
+                "this session has no transcribe-cpp model".to_owned(),
+            )),
+        };
+        match recreated {
             Ok(session) => {
                 self.session = Some(session);
                 result
